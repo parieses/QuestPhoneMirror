@@ -243,4 +243,6 @@
     <string name="log_clear_ok">Clear</string>
     <string name="log_cancel">Cancel</string>
     <string name="log_cleared">Today\'s log cleared</string>
+    <string name="receiver_control_recovering">Signaling channel lost, recovering picture…</string>
+    <string name="receiver_control_reconnecting">Control channel lost, reconnecting…</string>
 </resources>

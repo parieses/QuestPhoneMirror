@@ -242,4 +242,6 @@
     <string name="log_clear_ok">清空</string>
     <string name="log_cancel">取消</string>
     <string name="log_cleared">已清空当天日志</string>
+    <string name="receiver_control_recovering">信令通道断开，正在恢复画面…</string>
+    <string name="receiver_control_reconnecting">辅助通道断开，正在重新连接…</string>
 </resources>

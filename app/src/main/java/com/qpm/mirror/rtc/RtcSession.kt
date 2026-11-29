@@ -26,7 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class RtcSession(
     private val context: Context,
     val role: Role,
-    private val events: Events
+    private val events: Events,
+    /** 辅助 TCP 对端地址；据此推断局域网网段，过滤虚拟网卡 candidate。 */
+    peerHost: String? = null
 ) {
     enum class Role { OFFER, ANSWER }
 
@@ -79,6 +81,15 @@ class RtcSession(
     private val firstCandidateLogged = AtomicBoolean(false)
     /** 对端 candidate 同样只打第一条。 */
     private val firstRemoteIceLogged = AtomicBoolean(false)
+    /** 被过滤的不可达 candidate 只打第一条，避免刷屏；总数在 close 时汇总。 */
+    private val firstFilteredIceLogged = AtomicBoolean(false)
+    @Volatile private var filteredIceCount = 0
+
+    /**
+     * 纯局域网直连时，本端可用的 host candidate 必须与辅助 TCP 对端同网段。
+     * `26.26.26.x` 这类虚拟网卡地址交给对端只会让 ICE 永远卡在 CHECKING。
+     */
+    private val peerSubnet: String? = subnet16Of(peerHost)
 
     init {
         val (f, _) = RtcFactory.init(context)
@@ -151,6 +162,13 @@ class RtcSession(
                 // 会抛 NPE —— 而这里正是 native 线程，抛出去就是 SIGABRT。
                 val mid = candidate.sdpMid ?: "0"
                 val cand = candidate.sdp ?: return@guard
+                if (!isReachableCandidate(cand, peerSubnet)) {
+                    filteredIceCount++
+                    if (firstFilteredIceLogged.compareAndSet(false, true)) {
+                        QpmRtcLog.i("Session", "已过滤不可达 ICE candidate（虚拟网段/异网段）: $cand")
+                    }
+                    return@guard
+                }
                 if (firstCandidateLogged.compareAndSet(false, true)) {
                     QpmRtcLog.i("Session", "首个 ICE candidate 已交给辅助通道：$cand")
                 }
@@ -261,7 +279,7 @@ class RtcSession(
         val lines = text.replace("\r\n", "\n").split('\n')
             .filter { it.isNotBlank() }
             .filterNot { it.startsWith("a=extmap-allow-mixed") }
-            .filterNot { it.startsWith("a=candidate:") && it.contains(".local") }
+            .filterNot { it.startsWith("a=candidate:") && !isReachableCandidate(it, peerSubnet) }
         return lines.joinToString("\r\n") + "\r\n"
     }
 
@@ -550,6 +568,11 @@ class RtcSession(
 
     fun addIce(sdpMid: String, index: Int, candidate: String) {
         // 对端 candidate 一条都不能少：ICE 要连通，收发两侧都得有对方的 candidate。
+        // 但虚拟/异网段地址是必然选不上的死候选，留着只会拖慢收敛，与对端同样过滤。
+        if (!isReachableCandidate(candidate, peerSubnet)) {
+            QpmRtcLog.i("Session", "忽略对端不可达 candidate：$candidate")
+            return
+        }
         if (firstRemoteIceLogged.compareAndSet(false, true)) {
             QpmRtcLog.i("Session", "首条远端 ICE candidate：mid=$sdpMid idx=$index $candidate")
         }
@@ -602,8 +625,41 @@ class RtcSession(
         videoTrack = null
         peer = null
         dataChannel = null
+        if (filteredIceCount > 0) {
+            QpmRtcLog.i("Session", "本次会话共过滤 $filteredIceCount 条不可达 candidate")
+        }
         QpmRtcLog.i("Session", "会话已关闭")
     }
 
     fun peerState(): String = peer?.iceConnectionState()?.name ?: "NONE"
+
+    companion object {
+        /** 从对端地址取 IPv4 /16 前缀（192.168.1.76 -> "192.168."）；非 IPv4 不过滤网段。 */
+        private fun subnet16Of(host: String?): String? {
+            if (host.isNullOrBlank()) return null
+            val parts = host.split('.')
+            if (parts.size != 4 || parts.any { it.toIntOrNull() == null }) return null
+            return "${parts[0]}.${parts[1]}."
+        }
+
+        /** 取 candidate 的 connect address：candidate:<foundation> <comp> <proto> <prio> <addr> <port> … */
+        private fun addressOf(cand: String): String? {
+            val s = cand.trim().removePrefix("a=")
+            if (!s.startsWith("candidate:")) return null
+            return s.substringAfter("candidate:", "").split(Regex("\\s+")).getOrNull(4)
+        }
+
+        /**
+         * 判定 candidate 是否值得交给对端/塞进 PeerConnection。
+         * 纯局域网直连下只保留同网段 IPv4；回环、链路本地、mDNS 和已知虚拟网卡
+         * 网段（如 26.26.26.x）一律丢弃，避免 ICE 在不可达候选对上空耗。
+         */
+        private fun isReachableCandidate(cand: String, subnet: String?): Boolean {
+            val addr = addressOf(cand) ?: return false
+            if (addr.contains(':') || addr.endsWith(".local")) return false
+            if (addr == "0.0.0.0" || addr.startsWith("127.") || addr.startsWith("169.254.")) return false
+            if (addr.startsWith("26.26.")) return false
+            return subnet == null || addr.startsWith(subnet)
+        }
+    }
 }

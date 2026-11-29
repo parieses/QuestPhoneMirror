@@ -97,9 +97,13 @@ class ReceiverActivity : AppCompatActivity() {
 
     /** ICE 断连看门狗：DISCONNECTED 超过 8s 仍未恢复则主动重建会话。 */
     @Volatile private var iceDisconnectedAt = 0L
+    /** 辅助 TCP 信令通道丢失时刻；与媒体链路解耦后由看门狗决定何时重建。 */
+    @Volatile private var controlLostAt = 0L
+    @Volatile private var mediaAlive = false
     private val watchdogRunnable = object : Runnable {
         override fun run() {
             runCatching { checkIceStall() }
+            runCatching { checkControlLoss() }
             uiHandler.postDelayed(this, 1000)
         }
     }
@@ -191,11 +195,14 @@ class ReceiverActivity : AppCompatActivity() {
         client?.stop()
         paired = false
         iceDisconnectedAt = 0L
+        controlLostAt = 0L
+        mediaAlive = false
         lastAutoPairAttempt = true
         client = MirrorClient(
             context = this,
             onStatus = { s -> runUi { onStatus(s) } },
             onDisconnected = { runUi { onDisconnected() } },
+            onControlLost = { alive -> runUi { onControlLost(alive) } },
             onPairResult = { ok -> runUi { onPairResult(ok) } },
             onMultipleSenders = { devices -> runUi { onMultipleSenders(devices) } },
             onRejected = { reason -> runUi { onRejected(reason) } },
@@ -236,10 +243,13 @@ class ReceiverActivity : AppCompatActivity() {
         statusPanel.visibility = View.GONE
         hint.text = getString(R.string.receiver_pair_ok)
         iceDisconnectedAt = 0L
+        mediaAlive = true
+        controlLostAt = 0L
     }
 
     private fun onIceState(state: String) {
         QpmRtcLog.i("Receiver", "ICE 状态=$state")
+        mediaAlive = state == "CONNECTED" || state == "COMPLETED"
         when (state) {
             "DISCONNECTED" -> {
                 iceDisconnectedAt = SystemClock.elapsedRealtime()
@@ -264,6 +274,31 @@ class ReceiverActivity : AppCompatActivity() {
             iceDisconnectedAt = 0L
             startClient(client?.currentHost())
         }
+    }
+
+    /**
+     * 辅助 TCP 断开 ≠ 投屏断开：它只是配对/文件/SDP/ICE 的信令通道。
+     * 媒体已连通时先保住画面，由看门狗延时重建；媒体还没连通时
+     * candidate 后续无处可送，必须快速重连，而不是让用户对着黑屏等待。
+     */
+    private fun onControlLost(alive: Boolean) {
+        QpmLog.i(TAG, "onControlLost：辅助信令通道断开 mediaAlive=$alive")
+        controlLostAt = SystemClock.elapsedRealtime()
+        hint.text = getString(
+            if (alive) R.string.receiver_control_recovering
+            else R.string.receiver_control_reconnecting
+        )
+    }
+
+    private fun checkControlLoss() {
+        if (destroyed || isFinishing || isDestroyed) return
+        val t = controlLostAt
+        if (t == 0L) return
+        val threshold = if (mediaAlive) CONTROL_LOSS_RECOVER_MS else CONTROL_LOSS_FAST_RETRY_MS
+        if (SystemClock.elapsedRealtime() - t <= threshold) return
+        controlLostAt = 0L
+        QpmRtcLog.w("Receiver", "辅助通道丢失超时（mediaAlive=$mediaAlive），重建连接")
+        startClient(client?.currentHost())
     }
 
     /** 重新搜索：停掉旧连接，回到 UDP 自动发现（沿用当前加密开关）。 */
@@ -664,6 +699,10 @@ class ReceiverActivity : AppCompatActivity() {
         private const val REQ_PUSH = 1001
         /** ICE DISCONNECTED 超过此时长仍未恢复则重建连接。 */
         private const val ICE_STALL_REBUILD_MS = 8_000L
+        /** 媒体已连通但信令断开：给 WebRTC 一点时间自行维持，超时重建。 */
+        private const val CONTROL_LOSS_RECOVER_MS = 5_000L
+        /** 媒体尚未连通：candidate 无法再交换，快速重连。 */
+        private const val CONTROL_LOSS_FAST_RETRY_MS = 800L
     }
 
 }

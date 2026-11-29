@@ -13,6 +13,7 @@ import com.qpm.protocol.Type
 import java.io.BufferedInputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 接收端网络层（WebRTC 版）：
@@ -26,6 +27,8 @@ class MirrorClient(
     private val context: Context,
     private val onStatus: (String) -> Unit,
     private val onDisconnected: () -> Unit,
+    /** 辅助 TCP 断开但 WebRTC 可能仍存活：交给上层决定是否保留画面/自动恢复。 */
+    private val onControlLost: (Boolean) -> Unit = {},
     private val onPairResult: (Boolean) -> Unit = {},
     private val onFileList: (List<String>) -> Unit = {},
     private val onFileData: (FileChunk) -> Unit = {},
@@ -50,6 +53,10 @@ class MirrorClient(
     @Volatile private var stopped = false
     @Volatile private var host: String? = null
     @Volatile private var port: Int = CastService.TCP_PORT
+    /** 媒体层（ICE）是否连通：辅助通道断开时用它判断该保画面还是快速重连。 */
+    @Volatile private var mediaAlive = false
+    /** connectTo 已负责断开回调时，start/connect 的 finally 不再重复回调。 */
+    private val controlHandled = AtomicBoolean(false)
 
     /** 辅助 TCP 通道加密：与 CastService.Client 的 SecureChannel 对齐，避免握手等待与信令明文。 */
     private val channel = SecureChannel(Crypto.DIR_MIRROR)
@@ -83,18 +90,22 @@ class MirrorClient(
                     if (devices.size == 1) {
                         val d = devices[0]
                         onStatus("连接 ${d.host}:${d.port}")
+                        // 后续由 connectTo 统一汇报断开，finally 不再重复回调
+                        controlHandled.set(true)
                         connectTo(d.host, d.port, autoPair = true)
                         return@Thread
                     }
                     onStatus("发现 ${devices.size} 个发送端，请选择")
                     onMultipleSenders(devices)
+                    // 等待用户选择，不是断连
+                    controlHandled.set(true)
                     return@Thread
                 }
             } catch (e: Exception) {
                 QpmLog.w(TAG, "start 异常", e)
                 onStatus("连接中断：${e.message}")
             } finally {
-                onDisconnected()
+                if (!controlHandled.get() && !stopped) onDisconnected()
             }
         }, "qpm-discover").apply { isDaemon = true }.start()
     }
@@ -103,12 +114,13 @@ class MirrorClient(
         Thread({
             try {
                 onStatus("连接 $address:$port")
+                controlHandled.set(true)
                 connectTo(address, port, autoPair = pairCode == null, pairCode)
             } catch (e: Exception) {
                 QpmLog.w(TAG, "connect 异常", e)
                 onStatus("连接中断：${e.message}")
             } finally {
-                onDisconnected()
+                if (!controlHandled.get() && !stopped) onDisconnected()
             }
         }, "qpm-connect").apply { isDaemon = true }.start()
     }
@@ -162,16 +174,22 @@ class MirrorClient(
             }
             override fun onDataMessage(data: ByteArray) = handleControlFrame(data)
             override fun onIceState(state: org.webrtc.PeerConnection.IceConnectionState) {
+                mediaAlive = state == org.webrtc.PeerConnection.IceConnectionState.CONNECTED ||
+                    state == org.webrtc.PeerConnection.IceConnectionState.COMPLETED
                 onIceStateCallback(state.name)
                 if (state == org.webrtc.PeerConnection.IceConnectionState.FAILED) {
                     QpmRtcLog.w("Client", "ICE FAILED，请求对端重协商")
                     write(Proto.rtcRestart())
                 }
             }
-            override fun onConnected() = onConnectedCallback()
+            override fun onConnected() {
+                mediaAlive = true
+                onConnectedCallback()
+            }
             override fun onNeedRebuild(reason: String) {
                 QpmRtcLog.w("Client", "需要重建会话: $reason")
                 stop()
+                onControlLost(false)
             }
             override fun onError(reason: String) {
                 // SDP 协商失败：这条会话已不可用，断开让上层重连（重连会建全新 PeerConnection）
@@ -179,14 +197,15 @@ class MirrorClient(
                 onStatus("画面协商失败：$reason")
                 stop()
             }
-        })
+        }, peerHost = address)
 
+        var lostReason = "对端关闭辅助连接"
         while (!stopped) {
             val frame = try {
                 (pendingFrame ?: reader.read())?.let { channel.open(it) }
             } catch (e: Exception) {
-                QpmLog.w(TAG, "读帧异常，连接断开", e)
-                onStatus("连接中断：${e.message}")
+                lostReason = "${e.javaClass.simpleName}: ${e.message}"
+                QpmLog.w(TAG, "读帧异常，辅助通道断开", e)
                 null
             } ?: break
             pendingFrame = null
@@ -218,7 +237,13 @@ class MirrorClient(
                 else -> Unit
             }
         }
-        QpmLog.i(TAG, "辅助 TCP 主循环退出 host=$host")
+        QpmLog.i(TAG, "辅助 TCP 主循环退出 host=$host mediaAlive=$mediaAlive reason=$lostReason")
+        if (!stopped) {
+            // 辅助 TCP 只承载配对/文件/SDP/ICE 信令，不是视频链路本身。
+            // 它断开时不能一律当作「投屏断开」：媒体已连通就保住画面，
+            // 媒体还没连通才需要快速重建。具体策略交给上层。
+            onControlLost(mediaAlive)
+        }
     }
 
     /** DataChannel 收到的信息帧：发送端下发的屏幕尺寸等。 */

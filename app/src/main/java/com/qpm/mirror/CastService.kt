@@ -1307,7 +1307,7 @@ class CastService : Service() {
                     postStatus("画面协商失败：$reason")
                     mainHandler.post { close() }
                 }
-            })
+            }, peerHost = hostAddress)
             session?.attachVideoTrack(shared.track)
             // 触摸映射的前提：接收端必须先拿到手机真实屏幕尺寸（TouchMapper 为 0 时直接丢弃触摸）。
             syncScreenInfo()
