@@ -5,7 +5,7 @@
 *Quest / 手机 / 平板 / 电脑端，一个 APK 双角色，两端同一 Wi-Fi 即用*
 
 [![Platform](https://img.shields.io/badge/Platform-Android%207.0%2B%20%2F%20Quest-4a9eff)](https://github.com/parieses/QuestPhoneMirror)
-[![Version](https://img.shields.io/badge/Version-v0.26-4a9eff)](https://github.com/parieses/QuestPhoneMirror/releases)
+[![Version](https://img.shields.io/badge/Version-v0.27-4a9eff)](https://github.com/parieses/QuestPhoneMirror/releases)
 [![License](https://img.shields.io/badge/License-MIT-4a9eff)](https://github.com/parieses/QuestPhoneMirror/blob/main/LICENSE)
 [![Built with](https://img.shields.io/badge/Built_with-Kotlin%20%2B%20WebRTC-4a9eff)](https://webrtc.org/)
 [![Min SDK](https://img.shields.io/badge/Min__SDK-24-4a9eff)](https://github.com/parieses/QuestPhoneMirror)
@@ -172,6 +172,17 @@ QPM 把整条链路压进**一个 APK**——手机端 `MediaProjection` 录屏�
 * * *
 
 ## 📝 更新日志
+
+### v0.27
+
+**修复：候选过滤后本端零候选，ICE 仍停在 CHECKING**
+
+v0.26 装机反馈：虚拟网卡候选（`26.26.26.x`）确实被过滤掉了，但接收端 WebRTC 只枚举到这一条候选，过滤后本端一条都送不出去，ICE 依然连不通。这一版补上诊断与兜底：
+
+- **网络诊断快照**：会话建立前把全部 `NetworkInterface` IP、`ConnectivityManager.allNetworks()` 的 LinkProperties（含 Wi-Fi/VPN 标记）写进诊断日志（`rtc/Net`），可直接看到设备有哪些网卡、native 为什么只选中虚拟网卡
+- **进程网络绑定**：找到与对端同 `/16` 网段的 `Network` 后把进程绑到该网卡，让随后创建的 WebRTC socket 在正确网卡上收集候选；会话关闭时按 owner 解绑，不误伤其他会话
+- **零候选兜底**：本端候选全部被过滤时，gathering 结束会回发原始候选并告警；对端在一条正常候选都没收到时破例接纳，避免"过滤得越干净、越连不上"
+- 会话关闭日志增加实发/兜底/远端过滤与采纳统计，便于验证候选是否真的送出去了
 
 ### v0.26
 
@@ -495,8 +506,8 @@ app/        单 App 双角色
 ### 版本发布
 
 ```bash
-git tag v0.26        # 版本号唯一来源就是 git tag
-git push origin v0.26
+git tag v0.27        # 版本号唯一来源就是 git tag
+git push origin v0.27
 ```
 
 CI 在 push `v*` tag 时自动构建并挂 Release。**release 签名密钥经 GitHub Secrets 注入，不要写进 workflow 文件。**
