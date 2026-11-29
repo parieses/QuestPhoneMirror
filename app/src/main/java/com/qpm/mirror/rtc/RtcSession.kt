@@ -81,9 +81,22 @@ class RtcSession(
     private val firstCandidateLogged = AtomicBoolean(false)
     /** 对端 candidate 同样只打第一条。 */
     private val firstRemoteIceLogged = AtomicBoolean(false)
+    /** 对端候选过滤/破例接收统计，用于对称兜底判定。 */
+    @Volatile private var remoteFilteredCount = 0
+    @Volatile private var remoteAcceptedCount = 0
+    private val remoteFallbackLogged = AtomicBoolean(false)
     /** 被过滤的不可达 candidate 只打第一条，避免刷屏；总数在 close 时汇总。 */
     private val firstFilteredIceLogged = AtomicBoolean(false)
     @Volatile private var filteredIceCount = 0
+
+    /**
+     * 真正交给对端的 candidate 数。为 0 且 gathering 结束时必须兜底：
+     * 过滤掉全部候选 = ICE 没有任何地址可检查，只会永远停在 CHECKING。
+     */
+    @Volatile private var sentIceCount = 0
+    /** 被过滤掉的原始候选，保留前 8 条供兜底回发；native 回调线程与这里串行。 */
+    private val rejectedIce = ArrayList<Triple<String, Int, String>>()
+    @Volatile private var fallbackSent = false
 
     /**
      * 纯局域网直连时，本端可用的 host candidate 必须与辅助 TCP 对端同网段。
@@ -94,6 +107,9 @@ class RtcSession(
     init {
         val (f, _) = RtcFactory.init(context)
         factory = f
+        // 先诊断+绑定网络，再建 PeerConnection：native 的候选收集发生在 setLocalDescription
+        // 之后，绑定必须早于它才有机会让 socket 落在正确的网卡上。
+        NetworkBinding.prepare(context, peerHost, this)
         createPeer()
     }
 
@@ -155,7 +171,11 @@ class RtcSession(
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) =
-                guard("onIceGatheringChange") { QpmRtcLog.i("Session", "gathering=$state") }
+                guard("onIceGatheringChange") {
+                    QpmRtcLog.i("Session", "gathering=$state")
+                    // 收集结束后才能判定「本端是不是一条都没送出去」——中途判会误伤。
+                    if (state == PeerConnection.IceGatheringState.COMPLETE) fallbackIfNoCandidate()
+                }
 
             override fun onIceCandidate(candidate: IceCandidate) = guard("onIceCandidate") {
                 // sdpMid 是 @Nullable 平台类型：真机上有机会为 null，直接塞进非空参数
@@ -164,6 +184,9 @@ class RtcSession(
                 val cand = candidate.sdp ?: return@guard
                 if (!isReachableCandidate(cand, peerSubnet)) {
                     filteredIceCount++
+                    synchronized(rejectedIce) {
+                        if (rejectedIce.size < 8) rejectedIce.add(Triple(mid, candidate.sdpMLineIndex, cand))
+                    }
                     if (firstFilteredIceLogged.compareAndSet(false, true)) {
                         QpmRtcLog.i("Session", "已过滤不可达 ICE candidate（虚拟网段/异网段）: $cand")
                     }
@@ -172,6 +195,7 @@ class RtcSession(
                 if (firstCandidateLogged.compareAndSet(false, true)) {
                     QpmRtcLog.i("Session", "首个 ICE candidate 已交给辅助通道：$cand")
                 }
+                sentIceCount++
                 events.onSignalIce(mid, candidate.sdpMLineIndex, cand)
             }
 
@@ -217,6 +241,28 @@ class RtcSession(
                 events.onDataMessage(bytes)
             }
         })
+    }
+
+    /**
+     * 过滤后本端候选为 0 时的兜底。
+     *
+     * 只过滤不补位会让 ICE 连一条候选对都没有，永远停在 CHECKING —— 比不过滤更糟。
+     * 此时把原始候选回发给对端并明确告警：这些地址可能对端路由不到，但至少给 ICE
+     * 一条可检查的路径，也让日志直接暴露「网络枚举选错网卡」这件事。
+     */
+    private fun fallbackIfNoCandidate() {
+        if (fallbackSent || closed || sentIceCount > 0) return
+        val saved = synchronized(rejectedIce) { rejectedIce.take(8) }
+        if (saved.isEmpty()) return
+        fallbackSent = true
+        guard("fallbackIce") {
+            QpmRtcLog.w(
+                "Session",
+                "警告：本端 0 条候选通过过滤，兜底回发 ${saved.size} 条原始候选（可能不可达）"
+            )
+            saved.forEach { (mid, index, cand) -> events.onSignalIce(mid, index, cand) }
+            QpmRtcLog.w("Session", "兜底候选已发出；若仍 ICE=CHECKING，请看 rtc/Net 的网卡枚举日志")
+        }
     }
 
     // ---------- 发送端：挂视频轨 + offer ----------
@@ -570,9 +616,19 @@ class RtcSession(
         // 对端 candidate 一条都不能少：ICE 要连通，收发两侧都得有对方的 candidate。
         // 但虚拟/异网段地址是必然选不上的死候选，留着只会拖慢收敛，与对端同样过滤。
         if (!isReachableCandidate(candidate, peerSubnet)) {
-            QpmRtcLog.i("Session", "忽略对端不可达 candidate：$candidate")
-            return
+            remoteFilteredCount++
+            // 对称兜底：对端「本端候选全被过滤」时会把原始候选回发过来。若这里也照常
+            // 丢掉，兜底等于白发，ICE 仍然零候选对。只有在一条正常候选都没收到时才破例，
+            // 正常路径的过滤强度不变。
+            if (remoteAcceptedCount > 0) {
+                QpmRtcLog.i("Session", "忽略对端不可达 candidate：$candidate")
+                return
+            }
+            if (remoteFallbackLogged.compareAndSet(false, true)) {
+                QpmRtcLog.w("Session", "远端候选全部不可达，破例接受一条（对端兜底回发）：$candidate")
+            }
         }
+        remoteAcceptedCount++
         if (firstRemoteIceLogged.compareAndSet(false, true)) {
             QpmRtcLog.i("Session", "首条远端 ICE candidate：mid=$sdpMid idx=$index $candidate")
         }
@@ -620,13 +676,18 @@ class RtcSession(
         runCatching { dataChannel?.close() }
         runCatching { peer?.close() }
         runCatching { peer?.dispose() }
+        NetworkBinding.release(this)
         // 屏幕轨/采集器是进程级共享资源，归 ScreenCapture 释放；这里释放会把正在给
         // 其他连接出帧的轨道一起打死（下一轮连接就黑屏）
         videoTrack = null
         peer = null
         dataChannel = null
         if (filteredIceCount > 0) {
-            QpmRtcLog.i("Session", "本次会话共过滤 $filteredIceCount 条不可达 candidate")
+            QpmRtcLog.i(
+                "Session",
+                "本次会话共过滤 $filteredIceCount 条不可达 candidate，实发 $sentIceCount 条，兜底=$fallbackSent；" +
+                    "远端过滤 $remoteFilteredCount 条、采纳 $remoteAcceptedCount 条"
+            )
         }
         QpmRtcLog.i("Session", "会话已关闭")
     }
