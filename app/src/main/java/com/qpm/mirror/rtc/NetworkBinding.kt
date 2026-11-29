@@ -75,7 +75,8 @@ object NetworkBinding {
     private fun releaseInternal() {
         val n = bound
         val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val result = runCatching { cm?.unbindProcessFromNetwork() }
+        // ConnectivityManager 没有 unbindProcessFromNetwork()：传 null 才是官方解绑方式。
+        val result = runCatching { cm?.bindProcessToNetwork(null) }
         val err = result.exceptionOrNull()?.message
         QpmRtcLog.i("Net", "进程网络已解绑：$n" + if (err != null) "（失败：$err）" else "")
         bound = null
