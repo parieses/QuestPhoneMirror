@@ -5,7 +5,7 @@
 *Quest / 手机 / 平板 / 电脑端，一个 APK 双角色，两端同一 Wi-Fi 即用*
 
 [![Platform](https://img.shields.io/badge/Platform-Android%207.0%2B%20%2F%20Quest-4a9eff)](https://github.com/parieses/QuestPhoneMirror)
-[![Version](https://img.shields.io/badge/Version-v0.25-4a9eff)](https://github.com/parieses/QuestPhoneMirror/releases)
+[![Version](https://img.shields.io/badge/Version-v0.26-4a9eff)](https://github.com/parieses/QuestPhoneMirror/releases)
 [![License](https://img.shields.io/badge/License-MIT-4a9eff)](https://github.com/parieses/QuestPhoneMirror/blob/main/LICENSE)
 [![Built with](https://img.shields.io/badge/Built_with-Kotlin%20%2B%20WebRTC-4a9eff)](https://webrtc.org/)
 [![Min SDK](https://img.shields.io/badge/Min__SDK-24-4a9eff)](https://github.com/parieses/QuestPhoneMirror)
@@ -172,6 +172,18 @@ QPM 把整条链路压进**一个 APK**——手机端 `MediaProjection` 录屏�
 * * *
 
 ## 📝 更新日志
+
+### v0.26
+
+**修复：配对成功却一直黑屏**
+
+WebRTC 版实机出现「发射端显示连接成功、接收端黑屏」：信令与 SDP 全部完成，但 ICE 始终停在 `CHECKING`，随后辅助 TCP 通道退出就把媒体链路一并判死。
+
+- **候选过滤**：两端按辅助 TCP 对端地址推断局域网网段，剔除虚拟网卡（如 `26.26.26.x`）、mDNS `.local`、回环与链路本地地址，避免 ICE 在不可达候选对上空耗；本地 candidate、SDP 候选行、远端 candidate 三条路径统一处理，过滤结果写进诊断日志
+- **辅助通道与媒体解耦**：辅助 TCP 断开不再一律当作投屏断开——媒体已连通就先保住画面，5s 后再重建以恢复信令；媒体还没连通则 800ms 快速重连（此时后续候选已无处可送，等下去只会黑屏）。断开原因与 `mediaAlive` 状态一并记入日志
+- **修复重复断连回调**：发现多个发送端等待用户选择、主动刷新连接时不再误报「连接断开」
+
+建议两端同时升级到 v0.26；若只升级接收端，对端发来的虚拟网卡候选也会被过滤掉。
 
 ### v0.25
 
@@ -483,8 +495,8 @@ app/        单 App 双角色
 ### 版本发布
 
 ```bash
-git tag v0.25        # 版本号唯一来源就是 git tag
-git push origin v0.25
+git tag v0.26        # 版本号唯一来源就是 git tag
+git push origin v0.26
 ```
 
 CI 在 push `v*` tag 时自动构建并挂 Release。**release 签名密钥经 GitHub Secrets 注入，不要写进 workflow 文件。**
